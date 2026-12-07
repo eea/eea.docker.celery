@@ -1,0 +1,19 @@
+# The image's Python packages. requirements.txt is generated from this file
+# with hashes by ./lock.sh; do not edit requirements.txt by hand.
+celery==5.7.0
+redis==8.2.0
+requests==2.34.2
+
+# The dependencies of celery-message-consumer 1.2.1 and flexisettings 1.0.5,
+# which are installed without their own dependencies (requirements-sdist.in):
+# flexisettings asks for configloader[attrdict,yaml], but attrdict 2.0.1 does
+# not import on Python >= 3.10 and configloader then silently loses attribute
+# access to the settings. attrdict3 is its fork, under the same module name.
+configloader==1.0.1
+attrdict3==2.0.2
+pyyaml
+wrapt<2
+six
+
+# pip itself, for the REQUIREMENTS installed at startup
+pip==26.3

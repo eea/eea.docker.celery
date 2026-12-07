@@ -1,25 +1,29 @@
 #!/bin/bash
 set -e
 
-touch requirements.txt
-if [ ! -z "$REQUIREMENTS" ]; then
-  echo "$REQUIREMENTS" > requirements.txt
+# The image runs as the celery user (uid 500); started as root, the entrypoint
+# drops to that user first
+if [ "$(id -u)" = 0 ]; then
+  exec su-exec celery "$0" "$@"
 fi
 
-touch constraints.txt
-if [ ! -z "$CONSTRAINTS" ]; then
-  echo "$CONSTRAINTS" > constraints.txt
+# Extra packages, in the celery user's site-packages
+if [ -n "$REQUIREMENTS" ]; then
+  printf '%s\n' "$REQUIREMENTS" > requirements.txt
+  printf '%s\n' "$CONSTRAINTS" > constraints.txt
+  pip install --user --no-warn-script-location \
+    -r requirements.txt -c constraints.txt
 fi
 
-pip install -r requirements.txt -c constraints.txt
-
-cp /tasks.py /home/celery/
-if [ ! -z "$TASKS" ]; then
-  echo "$TASKS" >> tasks.py
+# in the working directory, where the requirements files go and where
+# "celery -A tasks" finds the module
+cp /tasks.py tasks.py
+if [ -n "$TASKS" ]; then
+  printf '%s\n' "$TASKS" >> tasks.py
 fi
 
 if [[ "$1" == "-"* ]]; then
-  exec su-exec celery celery "$@"
+  set -- celery "$@"
 fi
 
-exec su-exec celery "$@"
+exec "$@"

@@ -1,31 +1,24 @@
-version: "3"
 services:
   celery:
     image: eeacms/celery
+    read_only: true
+    tmpfs:
+    - /home/celery:uid=500,gid=500
+    - /tmp
+    cap_drop:
+    - ALL
+    security_opt:
+    - no-new-privileges:true
     environment:
       TZ: "Europe/Copenhagen"
       CELERY_BROKER_URL: "amqp://admin:admin@rabbit"
       CELERY_BACKEND_URL: "redis://redis"
-      REQUIREMENTS: |
-        nltk
-        requests
-      CONSTRAINTS: |
-        nltk==3.4
-        requests==2.21.0
       TASKS: |
         import requests
-        import nltk
-        nltk.download('punkt')
-
-        @message_handler('nltk_queue')
-        def handle_nltk(body):
-          tokens = nltk.word_tokenize(body)
-          print(tokens)
-          return tokens
 
         @message_handler('req_queue')
         def handle_req(url):
-          res = requests.get(url)
+          res = requests.get(url, timeout=30)
           status = res.status_code
           print("Got %s status code while calling %s" % (status, url))
           return status
@@ -34,12 +27,12 @@ services:
     - rabbit
 
   redis:
-    image: redis:5
+    image: valkey/valkey:7.2.16-alpine
 
   rabbit:
-    image: rabbitmq:management-alpine
+    image: rabbitmq:3.13-management-alpine
     ports:
-    - "15672:15672"
+    - "127.0.0.1:15672:15672"
     environment:
       TZ: Europe/Copenhagen
       RABBITMQ_DEFAULT_USER: admin

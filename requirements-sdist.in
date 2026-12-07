@@ -1,0 +1,5 @@
+# Source-only packages, built into wheels without their dependencies, which
+# requirements.in provides. ./lock.sh pins their hashes in
+# requirements-sdist.txt.
+flexisettings==1.0.5
+celery-message-consumer==1.2.1
