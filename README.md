@@ -4,15 +4,26 @@ Celery is an open source asynchronous task queue/job queue based on distributed 
 It is focused on real-time operation, but supports scheduling as well.
 
 This image allows you to run Celery worker together with your custom **Python dependencies**
-by passing **requirements** and **contraints** via environment variables `REQUIREMENTS` respectively `CONSTRAINTS`.
+by passing **requirements** and **constraints** via environment variables `REQUIREMENTS` respectively `CONSTRAINTS`.
 It also has the ability to consume **vanilla AMQP messages** (i.e. **not** Celery tasks) based on
 [celery-message-consumer](https://pypi.org/project/celery-message-consumer/)
 
 This image is generic, thus you can obviously re-use it within your non-related EEA projects.
 
-  - Celery **5.2.7**
-  - Python **3.7**
-  - Alpine **3.9**
+  - Celery **5.7.0**
+  - Python **3.13**
+  - Alpine **3.24**
+  - requests and redis included
+
+The container runs as the `celery` user (uid 500), as Celery did in the
+earlier images; started as root, the entrypoint drops to that user first.
+`REQUIREMENTS` are installed in the user's site-packages. The root filesystem
+can be read-only, as long as `/home/celery` and `/tmp` are writable (the
+entrypoint writes `tasks.py` in the home).
+
+All packages are pinned with hashes: edit `requirements.in` (or
+`requirements-sdist.in`, for the packages published only as sources), then
+run `./lock.sh` to regenerate the `.txt` files.
 
 
 ### Supported tags and respective Dockerfile links
@@ -22,6 +33,7 @@ This image is generic, thus you can obviously re-use it within your non-related 
 
 ### Stable and immutable tags
 
+  - `:5.7-1.0` [*Dockerfile*](https://github.com/eea/eea.docker.celery/tree/5.7-1.0/Dockerfile)
   - `:5.2-1.0` [*Dockerfile*](https://github.com/eea/eea.docker.celery/tree/5.2-1.0/Dockerfile)
 
 See [older versions](https://github.com/eea/eea.docker.celery/releases)
@@ -55,34 +67,27 @@ See [older versions](https://github.com/eea/eea.docker.celery/releases)
 Here is a basic example of a `docker-compose.yml` file using the `eeacms/celery` docker image:
 
 ```yaml
-  version: "3"
   services:
     celery:
-      image: eeacms/celery:5.2-1.0
+      image: eeacms/celery:5.7-1.0
+      read_only: true
+      tmpfs:
+      - /home/celery:uid=500,gid=500
+      - /tmp
+      cap_drop:
+      - ALL
+      security_opt:
+      - no-new-privileges:true
       environment:
         TZ: "Europe/Copenhagen"
         CELERY_BROKER_URL: "amqp://admin:admin@rabbit"
         CELERY_BACKEND_URL: "redis://redis"
-        REQUIREMENTS: |
-          nltk
-          requests
-        CONSTRAINTS: |
-          nltk==3.4
-          requests==2.21.0
         TASKS: |
           import requests
-          import nltk
-          nltk.download('punkt')
-
-          @message_handler('nltk_queue')
-          def handle_nltk(body):
-            tokens = nltk.word_tokenize(body)
-            print(tokens)
-            return tokens
 
           @message_handler('req_queue')
           def handle_req(url):
-            res = requests.get(url)
+            res = requests.get(url, timeout=30)
             status = res.status_code
             print("Got %s status code while calling %s" % (status, url))
             return status
@@ -91,12 +96,12 @@ Here is a basic example of a `docker-compose.yml` file using the `eeacms/celery`
       - rabbit
 
     redis:
-      image: redis:5
+      image: valkey/valkey:7.2.16-alpine
 
     rabbit:
-      image: rabbitmq:management-alpine
+      image: rabbitmq:3.13-management-alpine
       ports:
-      - "15672:15672"
+      - "127.0.0.1:15672:15672"
       environment:
         TZ: Europe/Copenhagen
         RABBITMQ_DEFAULT_USER: admin
@@ -125,7 +130,7 @@ You can either add Celery to your application and use it to add tasks by using t
 that will be catched and processed by `message handlers` defined via `TASKS` environment variable. For example:
 
 ```
-  $ docker run -it --rm --network=eeadockercelery_default --link=rabbit:rabbit python:2 bash
+  $ docker run -it --rm --network=eeadockercelery_default --link=rabbit:rabbit python:3 bash
   $ pip install eea.rabbitmq.client pika==0.10.0
   $ python
 ```
@@ -142,9 +147,6 @@ that will be catched and processed by `message handlers` defined via `TASKS` env
   >>> rabbit = RabbitMQConnector(**rabbit_config)
   >>> rabbit.open_connection()
 
-  >>> rabbit.declare_queue("nltk_queue")
-  >>> rabbit.send_message("nltk_queue", "Hello world !!!")
-
   >>> rabbit.declare_queue("req_queue")
   >>> rabbit.send_message("req_queue", "http://google.com")
 
@@ -158,9 +160,19 @@ See Celery logs:
 
 ## Failure handling
 
-If a task fails to run, `celery-message-consumer` will **retry** it, by default for **4 times** with an increasing TTL. First retry it after `200 ms`, then `1s`, then `1m`, then every `30m`. You can change this behaviour via `EVENT_CONSUMER_BACKOFF_FUNC` environment variable or change the maximum retries with `EVENT_CONSUMER_MAX_RETRIES` environment variable. See [celery-message-consumer docs](https://pypi.org/project/celery-message-consumer/) for more configuration environment variables.
+If a message handler fails, `celery-message-consumer` will **retry** it, by default for **4 times** with an increasing TTL. First retry it after `200 ms`, then `1s`, then `1m`, then every `30m`.
 
-If the task still fails after the max-retries, it is move to `queue.archived` and kept there by default for `24 days` after which the exchange will delete it. This gives opportunity for someone to manually retry the archived messages, perhaps after a code fix has been deployed. To change the number of days to keep failed jobs, use `EVENT_CONSUMER_ARCHIVE_EXPIRY` environment variable in `miliseconds` (e.g.: keep them for one year `EVENT_CONSUMER_ARCHIVE_EXPIRY=31536000000`)
+If the handler still fails after the max-retries, the message is moved to `queue.archived` and kept there by default for `24 days`, after which RabbitMQ deletes it. This gives opportunity for someone to manually retry the archived messages, perhaps after a code fix has been deployed.
+
+celery-message-consumer does **not** read its settings from environment variables. Set them in `TASKS`, before the handlers:
+
+```python
+from event_consumer.conf import settings
+settings.MAX_RETRIES = 10
+settings.BACKOFF_FUNC = lambda retry_count: 120  # seconds
+```
+
+or in a Python module named by `EVENT_CONSUMER_APP_CONFIG`, with the settings prefixed by `EVENT_CONSUMER_` (e.g. `EVENT_CONSUMER_MAX_RETRIES = 10`). The archive expiry is part of the `.archived` queue's arguments (`EVENT_CONSUMER_ARCHIVE_QUEUE_ARGS`): RabbitMQ refuses to declare an existing queue with other arguments, so changing it means deleting the queue first. See the [celery-message-consumer docs](https://pypi.org/project/celery-message-consumer/).
 
 
 ## Supported environment variables ##
@@ -169,13 +181,11 @@ Celery can be configured by modifying the following env variables, either when r
 
   * `CELERY_BROKER_URL` - Celery RabbitMQ broker URL - default `amqp://guest@rabbit`
   * `CELERY_BACKEND_URL` - Celery backend URL - default `redis://redis`
-  * `REQUIREMENTS` - Python pip's `requirements.txt`
-  * `CONSTRAINTS` - Python pip's `constraints.txt`
+  * `CELERY_WORKER_CONCURRENCY` - Number of worker processes - default: the number of CPUs, which in a container is the host's
+  * `REQUIREMENTS` - Python pip's `requirements.txt`: extra packages installed from PyPI at every start, in the `celery` user's site-packages
+  * `CONSTRAINTS` - Python pip's `constraints.txt`, used with `REQUIREMENTS`
   * `TASKS` - Celery worker's `tasks.py`
-  * `EVENT_CONSUMER_` - **celery-message-consumer** specific environment variables.
-    * `EVENT_CONSUMER_MAX_RETRIES` defaults to 4 (i.e. 1 attempt + 4 retries = 5 strikes)
-    * `EVENT_CONSUMER_ARCHIVE_EXPIRY` time in milliseconds to keep messages in the “archive” queue, after which the exchange will delete them. - default to `24 days`.
-    * [See more](https://pypi.org/project/celery-message-consumer)
+  * `EVENT_CONSUMER_APP_CONFIG` - Python module with the **celery-message-consumer** settings, prefixed by `EVENT_CONSUMER_` (see Failure handling)
 
 
 ## Copyright and license
